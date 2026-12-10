@@ -1,0 +1,220 @@
+;; =============================================================================
+;; carp-evo-nca / test/evo_nca_test.carp
+;; Verification Suite for `carp-evo-nca`:
+;;   1. Lossless 18-Bit `pack-topo(parent:7, role:4, partner:7)` Roundtrips
+;;      (Integer & Float), Cycle Sanitizer, Disuse Leaf Pruning, & Transitive
+;;      Subtree Cascade-Severing Bitmask!
+;;   2. `HoxNca` Morphogen-Driven Differentiation, Bilateral Sagittal Mirror-Twin
+;;      Induction (`-azimuth`, `-phase`), & Speculative Dream-Bud Complexity Hurdle
+;;   3. Prior-Anchored Baldwin/Lamarck Weight Inheritance + Log-Normal/Saltational
+;;      Stature Mutation + `wave_lenia` Edge-of-Chaos Viability Probe Calibrator
+;;      Rescuing an Inverted & Nearly-Dead Network!
+;;   4. Live Radeon RX 580 `WGPUComputePipeline` Compilation of All `EvoWGSL` Shaders!
+;; =============================================================================
+
+(load "Test.carp")
+(load "WGPU.carp")
+(load "../carp-evo-nca.carp")
+
+(use Test)
+(use Double)
+
+(defn approx= [a b eps]
+  (< (Double.abs (- a b)) eps))
+
+(defn verify-wgsl-pipeline [ctx wgsl entry]
+  (match (WGPU.create-pipeline ctx wgsl entry)
+    (Result.Error e)
+      (do
+        (println* "WGSL compile error (" entry "): " &e)
+        false)
+    (Result.Success pipe)
+      (do
+        (WGPU.free-pipeline pipe)
+        true)))
+
+(defn main []
+  (let [state (Test.State.init 0 0)]
+    (do
+      ;; -----------------------------------------------------------------------
+      ;; 1. Lossless 18-Bit `pack-topo` Roundtrips, Subtree Severing & Pruning
+      ;; -----------------------------------------------------------------------
+      (let [all-ok true]
+        (do
+          (for [par-i 0 128]
+            (for [rol-i 0 16]
+              (let [prt-i (Int.mod (+ (* par-i 7) (* rol-i 13)) 128)
+                    ci    (TopoDag.pack-topo par-i rol-i prt-i)
+                    cf    (TopoDag.pack-topo-f par-i rol-i prt-i)]
+                (when (not (and (= par-i (TopoDag.topo-parent ci))
+                                (and (= rol-i (TopoDag.topo-role ci))
+                                     (and (= prt-i (TopoDag.topo-partner ci))
+                                          (and (= par-i (TopoDag.topo-parent-f cf))
+                                               (and (= rol-i (TopoDag.topo-role-f cf))
+                                                    (= prt-i (TopoDag.topo-partner-f cf))))))))
+                  (set! all-ok false)))))
+          (set! state (Test.assert-true &state all-ok
+                        "18-bit pack-topo(parent:7, role:4, partner:7) roundtrips losslessly in Int & Float"))))
+
+      (let [dag (TopoDag.new 58 24)]
+        (do
+          ;; Build a branched tree rooted on basal spine:
+          ;;   Branch A: slot 0 (par=1) -> slot 1 (par=58) -> slot 3 (par=59) -> slot 4 (par=61)
+          ;;   Branch B (sibling): slot 2 (par=2) -> slot 5 (par=60, low bone-use=0.08 leaf!)
+          (ignore (TopoDag.set-organ! &dag 0 1  TopoDag.role-soma    1  0.45  0.8 0.2 0.80 0.85 0.1))
+          (ignore (TopoDag.set-organ! &dag 1 58 TopoDag.role-somite  58 0.42  0.8 0.1 0.80 0.85 0.1))
+          (ignore (TopoDag.set-organ! &dag 2 2  TopoDag.role-joint   2  0.50 -0.9 0.2 0.75 0.80 -0.2))
+          (ignore (TopoDag.set-organ! &dag 3 59 TopoDag.role-joint   59 0.38  0.9 -0.3 0.75 0.80 0.1))
+          (ignore (TopoDag.set-organ! &dag 4 61 TopoDag.role-gripper 61 0.40  0.9 -0.5 0.82 0.90 0.1))
+          (ignore (TopoDag.set-organ! &dag 5 60 TopoDag.role-ocellus 60 0.22 -0.5 0.4 0.08 0.70 -0.2))
+
+          ;; Sever slot 0 -> must cascade-sever {0, 1, 3, 4} and leave sibling Branch B {2, 5} intact!
+          (let [sev-mask (TopoDag.sever-subtree! &dag 0)]
+            (do
+              (set! state (Test.assert-true &state
+                            (and (TopoDag.mask-has-slot? sev-mask 0)
+                                 (and (TopoDag.mask-has-slot? sev-mask 1)
+                                      (and (TopoDag.mask-has-slot? sev-mask 3)
+                                           (and (TopoDag.mask-has-slot? sev-mask 4)
+                                                (and (not (TopoDag.mask-has-slot? sev-mask 2))
+                                                     (not (TopoDag.mask-has-slot? sev-mask 5)))))))
+                            "TopoDag.sever-subtree! cascade-severs exact transitive subtree {0,1,3,4} & spares {2,5}"))
+              (set! state (Test.assert-equal &state 2 (TopoDag.active-count &dag)
+                            "TopoDag active-count reflects remaining unsevered sibling branch {2,5}"))
+              (set! state (Test.assert-equal &state 0 (TopoDag.find-bud-slot &dag 2)
+                            "TopoDag.find-bud-slot reclaims severed contiguous slot pair (0, 1)"))
+
+              ;; Disuse apoptosis leaf pruning: slot 5 has bone-use 0.08 < 0.14 and no children, whereas slot 2 has bone-use 0.75
+              (let [pruned (TopoDag.prune-disused-leaves! &dag 2 0.14)]
+                (set! state (Test.assert-true &state
+                              (and (= 1 pruned)
+                                   (and (TopoDag.slot-active? &dag 2)
+                                        (not (TopoDag.slot-active? &dag 5))))
+                              "TopoDag.prune-disused-leaves! removes disused leaf organ while sparing active parent")))))))
+
+      ;; -----------------------------------------------------------------------
+      ;; 2. `HoxNca` Differentiation, Bilateral Mirror-Twin Induction & Hurdle
+      ;; -----------------------------------------------------------------------
+      (let [nca     (HoxNca.new-default 1234)
+            dag     (TopoDag.new 58 24)
+            ;; Anterior +Hox (`u_ap = 0.0`) + high wound/sensory deficit (`1.2`) -> Cephalic sensor (Fate 0)
+            b-head  (HoxNca.differentiate-bud &nca 1 6 0.0 0.2 0.35 1.25 0.0 -1 101)
+            ;; Thoracic ventral (`u_ap = 0.35`, `dv_cue = -0.95`) -> Ventral locomotory limb (Fate 1)
+            b-limb  (HoxNca.differentiate-bud &nca 2 6 0.35 -0.95 0.45 0.10 0.0 -1 202)
+            ;; High Wolff mechanical stress (`mean_stress = 1.05`) at crown (`u_ap = 0.0`) -> Calcified Antler (Fate 3)
+            b-antl  (HoxNca.differentiate-bud &nca 0 6 0.0 0.25 1.05 0.0 0.0 -1 303)
+            grafted (HoxNca.graft-bud-with-bilateral! &nca &dag &b-limb 8 true 404)]
+        (do
+          (set! state (Test.assert-true &state
+                        (and (= 0 @(HoxBudSpec.winning-fate &b-head))
+                             (= TopoDag.role-gripper @(HoxBudSpec.role-b &b-limb)))
+                        "HoxNca differentiates cephalic sensors anteriorly (+Hox) & grippers ventrally (-DV)"))
+          (set! state (Test.assert-equal &state TopoDag.role-antler @(HoxBudSpec.role-b &b-antl)
+                        "HoxNca differentiates calcified antlers under high Wolff mechanical stress"))
+          (set! state (Test.assert-equal &state 4 grafted
+                        "HoxNca.graft-bud-with-bilateral! induces 4 segments (primary + sagittal mirror twin)"))
+
+          (let [g0 (Array.unsafe-nth (TopoDag.genes &dag) 0)
+                g2 (Array.unsafe-nth (TopoDag.genes &dag) 2)
+                g1 (Array.unsafe-nth (TopoDag.genes &dag) 1)
+                g3 (Array.unsafe-nth (TopoDag.genes &dag) 3)]
+            (set! state (Test.assert-true &state
+                          (and (approx= @(OrganGene.azim g0) (- 0.0 @(OrganGene.azim g2)) 0.000001)
+                               (and (approx= @(OrganGene.phase g0) (- 0.0 @(OrganGene.phase g2)) 0.000001)
+                                    (= (TopoDag.topo-role @(OrganGene.topo-code g1))
+                                       (TopoDag.topo-role @(OrganGene.topo-code g3)))))
+                          "Bilateral mirror-twin organ pair has exact negated azimuth (-az) & anti-phase (-ph)")))
+
+          ;; Complexity-hurdle gate (`4` active organs => hurdle = `0.05 + 0.04 = 0.09`)
+          (set! state (Test.assert-true &state
+                        (and (not (HoxNca.accept-dream-bud? &dag 2.00 2.06 1 0.0))
+                             (HoxNca.accept-dream-bud? &dag 2.00 2.14 1 0.0))
+                        "HoxNca complexity hurdle rejects marginal +0.06 dream-bud and accepts +0.14 breakthrough"))))
+
+      ;; -----------------------------------------------------------------------
+      ;; 3. Prior-Anchored Baldwin/Lamarck Inheritance & Edge-of-Chaos Probe Calibrator
+      ;; -----------------------------------------------------------------------
+      (let [parent-l (NnLinear.new-xavier 4 4 505)
+            child-l  (NnLinear.new-zero 4 4)
+            w-innate (NnLinear.get-weight &parent-l 0 0)]
+        (do
+          ;; Simulate lifetime online RL learning shifting weight (0, 0) by +1.0 away from innate prior
+          (NnLinear.set-weight! &parent-l 0 0 (+ w-innate 1.0))
+          ;; Zero mutation (`mut_sigma = 0.0`), `anchor_k = 0.10` => exact `w_innate + 0.90`!
+          (EvoPop.inherit-baldwin-lamarck! &parent-l &child-l 0.10 0.0 3.4 1.6 606)
+          (set! state (Test.assert-true &state
+                        (approx= (+ w-innate 0.90) (NnLinear.get-weight &child-l 0 0) 0.000001)
+                        "Baldwin/Lamarck inheritance retains 90% learned weight anchored 10% to innate prior"))))
+
+      ;; Edge-of-Chaos Viability Probe Calibrator rescuing an inverted, attenuated, badly-biased network!
+      (let [hid-net (NnLinear.new-xavier 8 16 707)
+            out-net (NnLinear.new-zero 16 2)
+            p-core  (EvoPop.default-core-probe8)
+            p-rim   (EvoPop.default-rim-probe8)
+            h-core  (NnLinear.forward &hid-net &p-core)
+            h-rim   (NnLinear.forward &hid-net &p-rim)]
+        (do
+          ;; Deliberately construct a pathological DEAD + INVERTED + EXPLODING-BIAS readout:
+          ;; Tiny weights aligned negatively with `(tanh(h_core) - tanh(h_rim))` so `v_core < v_rim`
+          ;; with tiny span `~0.04 << 0.75`, plus awful bias `+1.95`!
+          (for [j 0 16]
+            (let [hc (EvoPop.eval-spec-act @(Array.unsafe-nth &h-core j) 0)
+                  hr (EvoPop.eval-spec-act @(Array.unsafe-nth &h-rim  j) 0)]
+              (NnLinear.set-weight! &out-net 0 j (* -0.015 (- hc hr)))))
+          (NnLinear.set-bias! &out-net 0 1.95)
+
+          (let [vc-pre (EvoPop.eval-probe &hid-net &out-net 0 0 &p-core)
+                vr-pre (EvoPop.eval-probe &hid-net &out-net 0 0 &p-rim)]
+            (do
+              (set! state (Test.assert-true &state (and (< vc-pre vr-pre) (> vr-pre 1.5))
+                            "Pre-calibration pathological network has inverted polarity & exploding vacuum bias"))
+
+              (EvoPop.calibrate-net-probes! &hid-net &out-net 0 0 &p-core &p-rim)
+
+              (let [vc-post   (EvoPop.eval-probe &hid-net &out-net 0 0 &p-core)
+                    vr-post   (EvoPop.eval-probe &hid-net &out-net 0 0 &p-rim)
+                    span-post (- vc-post vr-post)]
+                (do
+                  (set! state (Test.assert-true &state (>= span-post 0.75)
+                                "Edge-of-Chaos probe calibrator rescues dead/inverted span to >= 0.75"))
+                  (set! state (Test.assert-true &state (and (> vc-post 0.45) (< vr-post -0.20))
+                                "Edge-of-Chaos probe calibrator centers bias so core > 0 (alive) & rim < 0 (quiescent)"))))))))
+
+      ;; Population tournament & alpha-replacement integration check
+      (let [pop (EvoPop.new 6 8 16 2 58 16 808)
+            pc  (EvoPop.default-core-probe8)
+            pr  (EvoPop.default-rim-probe8)]
+        (do
+          (EvoMember.set-fitness! (Array.unsafe-nth (EvoPop.members &pop) 3) 99.5)
+          (let [par-used (EvoPop.reproduce-into-slot! &pop 0 3 0 &pc &pr true 909)
+                child0   (Array.unsafe-nth (EvoPop.members &pop) 0)
+                vc-c0    (EvoPop.eval-probe (EvoMember.hidden child0) (EvoMember.readout child0) 0 0 &pc)
+                vr-c0    (EvoPop.eval-probe (EvoMember.hidden child0) (EvoMember.readout child0) 0 0 &pr)]
+            (set! state (Test.assert-true &state
+                          (and (= 3 par-used)
+                               (and (= 1 @(EvoMember.generation child0))
+                                    (> (- vc-c0 vr-c0) 0.74)))
+                          "EvoPop.reproduce-into-slot! inherits alpha parent & auto-calibrates newborn at Edge of Chaos")))))
+
+      ;; -----------------------------------------------------------------------
+      ;; 4. Live Radeon RX 580 `WGPU.carp` Pipeline Compilation of All `EvoWGSL` Shaders
+      ;; -----------------------------------------------------------------------
+      (match (WGPU.create-context)
+        (Result.Error e)
+          (do
+            (println* "WGPU context failed: " &e)
+            (set! state (Test.assert-true &state false "WGPU context creation on RX 580")))
+        (Result.Success ctx)
+          (let [sh-hox (EvoWGSL.hox-topo-compute-wgsl)
+                sh-cal (EvoWGSL.lamarck-calibrator-compute-wgsl)
+                ok1    (verify-wgsl-pipeline ctx &sh-hox "cs_main")
+                ok2    (verify-wgsl-pipeline ctx &sh-cal "cs_main")]
+            (do
+              (WGPU.free-context ctx)
+              (set! state (Test.assert-true &state ok1
+                            "RX 580 WGSL pipeline: EvoWGSL.hox-topo-compute-wgsl (18-bit DAG + Hox-NCA)"))
+              (set! state (Test.assert-true &state ok2
+                            "RX 580 WGSL pipeline: EvoWGSL.lamarck-calibrator-compute-wgsl (Lamarck + Probe Calibrator)")))))
+
+      (Test.print-test-results &state)
+      (if (> @(Test.State.failed &state) 0) 1 0))))

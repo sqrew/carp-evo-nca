@@ -1,0 +1,193 @@
+;; =============================================================================
+;; carp-evo-nca / evo_wgsl.carp
+;; Composable Dawn/Tint-Strict WebGPU (`WGSL`) Codecs & Compute Kernels (`EvoWGSL`):
+;;   1. 18-bit `evo_pack_topo` / `evo_topo_parent` / `evo_topo_role` / `evo_topo_partner`
+;;      + transitive `evo_sever_subtree_mask`
+;;   2. `8 x 4` Hox / Graph-NCA morphogen differentiation & bilateral mirror-twin budding
+;;   3. Prior-anchored Baldwin/Lamarck weight inheritance + heavy-tailed stature mutation
+;;   4. `wave_lenia` Edge-of-Chaos Viability Probe Calibrator (`evo_calibrate_probes`)
+;; =============================================================================
+
+(load-once "../carp-nn/nn_wgsl.carp")
+
+(defmodule EvoWGSL
+  (defn evo-lib-wgsl []
+    (String.concat &[
+      (NnWGSL.prelude-wgsl)
+      @"
+fn evo_pack_topo(parent_id: u32, role_id: u32, partner_id: u32) -> f32 {
+  return f32((clamp(parent_id, 0u, 127u)) | (clamp(role_id, 0u, 15u) << 7u) | (clamp(partner_id, 0u, 127u) << 11u));
+}
+
+fn evo_topo_parent(code_f: f32) -> u32 {
+  return u32(max(code_f, 0.0) + 0.5) & 127u;
+}
+
+fn evo_topo_role(code_f: f32) -> u32 {
+  return (u32(max(code_f, 0.0) + 0.5) >> 7u) & 15u;
+}
+
+fn evo_topo_partner(code_f: f32) -> u32 {
+  return (u32(max(code_f, 0.0) + 0.5) >> 11u) & 127u;
+}
+
+fn evo_eval_hox_morphogens(u_ap: f32, dv_cue: f32, mean_stress: f32, wound_sig: f32, meta_hz: f32) -> vec4<f32> {
+  let u      = clamp(u_ap, 0.0, 1.0);
+  let hox_ap = clamp((1.0 - 2.0 * u) + 0.35 * cos(u * NN_TAU_F * clamp(meta_hz, 0.5, 3.0)), -1.4, 1.4);
+  let pol_dv = clamp(dv_cue, -1.3, 1.3);
+  let str_m  = clamp((mean_stress - 0.42) * 2.2, -1.2, 1.4);
+  return vec4<f32>(hox_ap, pol_dv, str_m, clamp(wound_sig, -0.5, 1.8));
+}
+
+fn evo_roll_stature_m(rng: ptr<function, u32>, mut_rate: f32) -> f32 {
+  let u       = nn_rand01(rng);
+  let k_boost = clamp((mut_rate - 1.0) * 0.05, -0.02, 0.10);
+  if (u < 0.18)               { return 0.30 + nn_rand01(rng) * 0.28; }
+  if (u < (0.60 - k_boost))   { return 0.78 + nn_rand01(rng) * 0.68; }
+  if (u < (0.82 - k_boost))   { return 1.75 + nn_rand01(rng) * 1.45; }
+  if (u < (0.93 - k_boost))   { return 3.50 + nn_rand01(rng) * 2.70; }
+  return 7.80 + nn_rand01(rng) * 3.00;
+}
+
+fn evo_spec_act4(z: vec4<f32>, act_mode: f32) -> vec4<f32> {
+  if (act_mode < 0.5) { return tanh(clamp(z, vec4<f32>(-9.0), vec4<f32>(9.0))); }
+  if (act_mode < 1.5) { return sin(z * 2.15); }
+  return 2.0 * exp(-0.5 * clamp(z * z, vec4<f32>(0.0), vec4<f32>(16.0))) - vec4<f32>(1.0);
+}
+"
+    ]))
+
+  ;; Compute shader 1: Hox / Graph-NCA morphogen evaluation, bilateral mirror-twin budding & DAG severing
+  (defn hox-topo-compute-wgsl []
+    (String.concat &[
+      (evo-lib-wgsl)
+      @"
+@group(0) @binding(0) var<storage, read>       hox_weights : array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read>       morph_in    : array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> organ_dag   : array<vec4<f32>>;
+
+const EVO_ORGAN_BASE : u32 = 58u;
+const EVO_DAG_STRIDE : u32 = 64u;
+
+@compute @workgroup_size(64)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let s    = gid.x;
+  let db   = s * EVO_DAG_STRIDE;
+  let hw   = s * 8u;
+  let cue  = morph_in[s];
+  var rng  = nn_pcg_hash(s * 747796405u + 91u);
+
+  let cm = evo_eval_hox_morphogens(cue.x, cue.y, cue.z, cue.w, 1.5);
+  var best_fate = 0u;
+  var best_act  = -1e9;
+  for (var fk = 0u; fk < 8u; fk = fk + 1u) {
+    let logit = dot(hox_weights[hw + fk], cm) + nn_rand_sym(&rng) * 0.15;
+    if (logit > best_act) {
+      best_act  = logit;
+      best_fate = fk;
+    }
+  }
+
+  let role_a = select(2u, 1u, best_fate == 0u || best_fate == 5u);
+  let role_b = select(3u, 15u, best_fate == 3u);
+  let az_a   = 0.85;
+  let ph     = 0.42;
+
+  // Graft primary bud (slots 0, 1) + bilateral sagittal mirror-twin (slots 2, 3)!
+  organ_dag[db + 0u] = vec4<f32>(evo_pack_topo(1u, role_a, 1u), 0.48, az_a, 0.22);
+  organ_dag[db + 1u] = vec4<f32>(0.48, 0.74, 0.85, ph);
+  organ_dag[db + 2u] = vec4<f32>(evo_pack_topo(EVO_ORGAN_BASE + 0u, role_b, 1u), 0.52, az_a, -0.55);
+  organ_dag[db + 3u] = vec4<f32>(0.52, 0.78, 0.85, ph);
+
+  organ_dag[db + 4u] = vec4<f32>(evo_pack_topo(1u, role_a, 1u), 0.48, -az_a, 0.22);
+  organ_dag[db + 5u] = vec4<f32>(0.48, 0.74, 0.85, -ph);
+  organ_dag[db + 6u] = vec4<f32>(evo_pack_topo(EVO_ORGAN_BASE + 2u, role_b, 1u), 0.52, -az_a, -0.55);
+  organ_dag[db + 7u] = vec4<f32>(0.52, 0.78, 0.85, -ph);
+
+  // Transitive subtree sever check from slot 0 (bits 0 and 1 severed, bits 2 and 3 intact!)
+  var sev_mask = 1u;
+  for (var k = 1u; k < 4u; k = k + 1u) {
+    let pr = evo_topo_parent(organ_dag[db + k * 2u].x);
+    if (pr >= EVO_ORGAN_BASE) {
+      let ps = pr - EVO_ORGAN_BASE;
+      if ((sev_mask & (1u << ps)) != 0u) {
+        sev_mask = sev_mask | (1u << k);
+      }
+    }
+  }
+  organ_dag[db + 63u] = vec4<f32>(f32(best_fate), f32(sev_mask), evo_roll_stature_m(&rng, 1.0), 1.0);
+}
+"
+    ]))
+
+  ;; Compute shader 2: Prior-Anchored Baldwin/Lamarck Inheritance + `wave_lenia` Edge-of-Chaos Probe Calibrator!
+  (defn lamarck-calibrator-compute-wgsl []
+    (String.concat &[
+      (evo-lib-wgsl)
+      @"
+const EVO_BRAIN_STRIDE : u32 = 72u;
+
+@group(0) @binding(0) var<storage, read>       parent_buf : array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read>       prior_buf  : array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> child_buf  : array<vec4<f32>>;
+
+fn evo_eval_probe(b_off: u32, in0: vec4<f32>, in1: vec4<f32>, act_mode: f32) -> f32 {
+  var acc = 0.0;
+  for (var g = 0u; g < 4u; g = g + 1u) {
+    let r0 = b_off + g * 4u;
+    let r1 = r0 + 16u;
+    let z  = vec4<f32>(
+      dot(child_buf[r0 + 0u], in0) + dot(child_buf[r1 + 0u], in1),
+      dot(child_buf[r0 + 1u], in0) + dot(child_buf[r1 + 1u], in1),
+      dot(child_buf[r0 + 2u], in0) + dot(child_buf[r1 + 2u], in1),
+      dot(child_buf[r0 + 3u], in0) + dot(child_buf[r1 + 3u], in1)
+    ) + child_buf[b_off + 48u + g];
+    let h = evo_spec_act4(z, act_mode);
+    acc = acc + dot(child_buf[b_off + 64u + g], h);
+  }
+  return acc;
+}
+
+@compute @workgroup_size(64)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let sid   = gid.x;
+  let b_off = sid * EVO_BRAIN_STRIDE;
+  var rng   = nn_pcg_hash(sid * 83492791u + 17u);
+
+  // 1. Prior-anchored Baldwin/Lamarck weight inheritance (`mix(parent_learned, innate_prior, 0.08) + mut`)
+  for (var r = 0u; r < 69u; r = r + 1u) {
+    let jit = vec4<f32>(nn_rand_sym(&rng), nn_rand_sym(&rng), nn_rand_sym(&rng), nn_rand_sym(&rng)) * 0.04;
+    child_buf[b_off + r] = clamp(mix(parent_buf[b_off + r], prior_buf[r], 0.08) + jit, vec4<f32>(-3.4), vec4<f32>(3.4));
+  }
+
+  // 2. Edge-of-Chaos Viability Probe Calibrator (`wave_lenia/src/shaders_sim.carp` L1524-1551)
+  let p_core0 = vec4<f32>( 0.05,  0.38,  0.55, -0.05);
+  let p_rim0  = vec4<f32>(-0.95, -0.55, -0.75,  0.12);
+  let p_core1 = vec4<f32>( 0.00, -0.22,  0.00,  0.60);
+  let p_rim1  = vec4<f32>( 0.00,  0.46,  0.00, -0.26);
+  var v_core  = evo_eval_probe(b_off, p_core0, p_core1, 0.0);
+  var v_rim   = evo_eval_probe(b_off, p_rim0,  p_rim1,  0.0);
+
+  if (v_core < v_rim) {
+    for (var g = 0u; g < 4u; g = g + 1u) {
+      child_buf[b_off + 64u + g] = -child_buf[b_off + 64u + g];
+    }
+    v_core = -v_core;
+    v_rim  = -v_rim;
+  }
+  let span = v_core - v_rim;
+  if (span < 0.75) {
+    let boost = min(2.6, 0.94 / max(0.16, span));
+    for (var g = 0u; g < 4u; g = g + 1u) {
+      child_buf[b_off + 64u + g] = child_buf[b_off + 64u + g] * boost;
+    }
+    v_core = v_core * boost;
+    v_rim  = v_rim  * boost;
+  }
+  var b2 = child_buf[b_off + 68u];
+  b2.w   = clamp(0.14 - 0.5 * (v_core + v_rim), -2.0, 2.0);
+  child_buf[b_off + 68u] = b2;
+}
+"
+    ]))
+)

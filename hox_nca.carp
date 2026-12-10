@@ -1,0 +1,224 @@
+;; =============================================================================
+;; carp-evo-nca / hox_nca.carp
+;; Evolvable `F x C` Hox / Graph-NCA Developmental Morphogenesis Regulator (`HoxNca`):
+;;   - Maps 4-channel local chemical morphogens `(hox_ap, polar_dv, mech_stress, wound_signal)`
+;;     + metameric Anterior-Posterior (`AP`) cosine wave to organ differentiation fates
+;;   - Bilateral sagittal mirror-twin induction (`-azimuth`, `-phase`)
+;;   - Speculative dream-bud complexity-hurdle acceptance (`0.05 + 0.010 * n_active`)
+;; =============================================================================
+
+(load-once "topo_dag.carp")
+
+(deftype HoxBudSpec [
+  par-a       Int
+  role-a      Int
+  part-a      Int
+  role-b      Int
+  part-b      Int
+  self-part-b Bool
+  len-a       Double
+  len-b       Double
+  az-a        Double
+  el-a        Double
+  az-b        Double
+  el-b        Double
+  grade       Double
+  phase       Double
+  epist-bonus Double
+  winning-fate Int
+])
+
+(deftype HoxNca [
+  regulator    NnLinear ;; C -> F (default 4 -> 8) vec4-aligned developmental genome
+  n-fates      Int
+  n-channels   Int
+  metameric-hz Double   ;; Metameric cosine wave frequency along AP axis (0.5 .. 3.0)
+  sym-prob     Double   ;; Bilateral sagittal mirror-twin induction probability (0.2 .. 1.0)
+  dv-bias      Double
+  wound-bias   Double
+])
+
+(defmodule HoxNca
+  ;; Initializes an `8 x 4` Hox-NCA regulatory genome with `slinks` biological developmental priors
+  ;; (`shaders_sim.carp` lines 61-64):
+  ;;   Fate 0: Cephalic sensors (+Hox_AP + Wound -> Ocellus / Snoot / Tympanum)
+  ;;   Fate 1: Ventral locomotory limb (-Polar_DV -> Joint + Gripper)
+  ;;   Fate 2: Ectopic secondary spine / dorsal winch (+Polar_DV + Soma)
+  ;;   Fate 3: Mechanosensory Wolff-stress calcification (+Stress -> Antler / Carapace)
+  ;;   Fate 4: Thoracic patagium wing / hydrofoil membrane (+Polar_DV)
+  ;;   Fate 5: Predatory strike stalk (+Stress - Hox -> Maw / Scythe / Crusher)
+  ;;   Fate 6: Exocrine alchemical gland (+Wound)
+  ;;   Fate 7: Dorsal / ceiling gripper limb (+Polar_DV - Hox)
+  (defn new-default [seed]
+    (let [reg (NnLinear.new-xavier 4 8 seed)]
+      (do
+        ;; Seed biological prior rows 0..3 matching `innate_spinal_prior` (242..245)
+        (NnLinear.set-weight! &reg 0 0  1.25) (NnLinear.set-weight! &reg 0 1  0.35)
+        (NnLinear.set-weight! &reg 0 2  0.10) (NnLinear.set-weight! &reg 0 3  0.95)
+
+        (NnLinear.set-weight! &reg 1 0  0.15) (NnLinear.set-weight! &reg 1 1 -1.15)
+        (NnLinear.set-weight! &reg 1 2  0.45) (NnLinear.set-weight! &reg 1 3  0.40)
+
+        (NnLinear.set-weight! &reg 3 0  0.35) (NnLinear.set-weight! &reg 3 1  0.45)
+        (NnLinear.set-weight! &reg 3 2  1.55) (NnLinear.set-weight! &reg 3 3  0.20)
+
+        (NnLinear.set-weight! &reg 4 0 -0.45) (NnLinear.set-weight! &reg 4 1  1.05)
+        (NnLinear.set-weight! &reg 4 2 -0.25) (NnLinear.set-weight! &reg 4 3  0.30)
+
+        (NnLinear.set-weight! &reg 5 0 -0.85) (NnLinear.set-weight! &reg 5 1 -0.20)
+        (NnLinear.set-weight! &reg 5 2  1.20) (NnLinear.set-weight! &reg 5 3  0.35)
+
+        (NnLinear.anchor-prior-to-current! &reg)
+        (HoxNca.init reg 8 4 1.5 0.85 0.0 0.0))))
+
+  ;; Computes the 4-channel local chemical morphogen vector `(hox_ap, polar_dv, mech_stress, wound)`
+  ;; at normalized Anterior-Posterior coordinate `u-ap in [0, 1]` (`0 = head`, `1 = tail`)!
+  (defn eval-morphogens [nca u-ap dv-cue mean-stress wound-signal]
+    (let [u      (NnAct.clamp-val u-ap 0.0 1.0)
+          f-meta (NnAct.clamp-val @(HoxNca.metameric-hz nca) 0.5 3.0)
+          wave   (* 0.35 (Double.cos (* (* u 6.283185307179586) f-meta)))
+          hox-ap (NnAct.clamp-val (+ (- 1.0 (* 2.0 u)) wave) -1.4 1.4)
+          pol-dv (NnAct.clamp-val (+ dv-cue (* @(HoxNca.dv-bias nca) 0.35)) -1.3 1.3)
+          str-m  (NnAct.clamp-val (* (- mean-stress 0.42) 2.2) -1.2 1.4)
+          wnd-m  (NnAct.clamp-val (+ wound-signal (* @(HoxNca.wound-bias nca) 0.35)) -0.5 1.8)]
+      [hox-ap pol-dv str-m wnd-m]))
+
+  ;; Evaluates the `F x C` Hox-NCA regulatory genome at `parent-node` (`u-ap in [0,1]`)
+  ;; and differentiates a 2-segment organ bud `HoxBudSpec` (`shaders_sim.carp` L1003-1167)!
+  (defn differentiate-bud [nca parent-node spine-count u-ap dv-cue mean-stress wound-signal noise-scale mode-hint seed]
+    (let [c-morph (eval-morphogens nca u-ap dv-cue mean-stress wound-signal)
+          hox-ap  @(Array.unsafe-nth &c-morph 0)
+          pol-dv  @(Array.unsafe-nth &c-morph 1)
+          str-m   @(Array.unsafe-nth &c-morph 2)
+          wnd-m   @(Array.unsafe-nth &c-morph 3)
+          logits  (NnLinear.forward (HoxNca.regulator nca) &c-morph)
+          nf      @(HoxNca.n-fates nca)
+          best-f  0
+          best-v  -1000000000.0]
+      (do
+        (for [fk 0 nf]
+          (let [div-b (if (and (>= mode-hint 0) (= fk (Int.mod mode-hint nf))) 0.52 0.0)
+                jit   (* (nn-pcg-sym (+ (* seed 747796405) (* fk 19349663))) noise-scale)
+                val   (+ @(Array.unsafe-nth &logits fk) (+ div-b jit))]
+            (when (> val best-v)
+              (do
+                (set! best-v val)
+                (set! best-f fk)))))
+
+        (let [side  (if (> (nn-pcg-u01 (+ seed 11)) 0.5) 1.0 -1.0)
+              r1    (nn-pcg-u01 (+ seed 23))
+              r2    (nn-pcg-u01 (+ seed 37))
+              ph    (* (nn-pcg-sym (+ seed 53)) 0.78)
+              grd   (NnAct.clamp-val (+ 0.74 (* 0.22 (NnAct.sigmoid best-v))) 0.55 0.98)
+              sc    (if (> spine-count 2) spine-count 6)
+              pelv  (- sc 2)
+              fate  (Int.mod best-f 8)]
+          (if (= fate 0)
+            ;; Fate 0: Cephalic sensory organ (head parent 0 when anterior +Hox!)
+            (let [par   (if (> hox-ap 0.25) 0 parent-node)
+                  rol-b (if (> wnd-m 0.65) TopoDag.role-snoot TopoDag.role-ocellus)
+                  az    (* side (+ 0.28 (* r1 0.55)))]
+              (HoxBudSpec.init par TopoDag.role-somite par rol-b par false
+                               0.26 0.22 az 0.58 (* az 0.45) 0.28 grd ph
+                               (NnAct.clamp-val (* wnd-m 0.22) 0.0 0.34) 0))
+          (if (or (= fate 1) (= fate 7))
+            ;; Fate 1 / 7: Ventral or Dorsal Anywhere-Limb (Joint -> Gripper)
+            (let [dorsal (and (= fate 7) (> pol-dv 0.45))
+                  az     (* side (+ 0.72 (* r1 1.25)))
+                  el-a   (if dorsal 0.72 0.22)
+                  el-b   (if dorsal 0.82 -0.58)]
+              (HoxBudSpec.init parent-node TopoDag.role-joint parent-node TopoDag.role-gripper parent-node false
+                               (+ 0.46 (* r1 0.18)) (+ 0.50 (* r2 0.20)) az el-a az el-b grd ph 0.0 fate))
+          (if (= fate 2)
+            ;; Fate 2: Ectopic Secondary Spine (Soma -> Somite)
+            (let [az (* side (+ 0.55 (* r1 1.10)))]
+              (HoxBudSpec.init parent-node TopoDag.role-soma parent-node TopoDag.role-somite parent-node true
+                               (+ 0.42 (* r1 0.14)) (+ 0.40 (* r2 0.14)) az 0.20 az 0.16 grd ph 0.16 2))
+          (if (= fate 3)
+            ;; Fate 3: Mechanosensory Wolff-Stress Calcification -> Cranial Antler or Chitin Carapace
+            (if (and (> hox-ap 0.30) (> pol-dv -0.10))
+              (let [az1 (* side (+ 0.42 (* r1 0.50)))
+                    az2 (* side (+ 0.24 (* r2 0.36)))]
+                (HoxBudSpec.init 0 TopoDag.role-antler 0 TopoDag.role-antler 0 true
+                                 0.46 0.44 az1 0.56 az2 0.52 0.95 ph 0.0 3))
+              (let [az (* side (+ 0.45 (* r1 0.60)))]
+                (HoxBudSpec.init parent-node TopoDag.role-joint parent-node TopoDag.role-carapace parent-node false
+                                 0.36 0.42 az 0.18 (* az 0.65) 0.08 0.92 ph 0.0 3)))
+          (if (= fate 4)
+            ;; Fate 4: Thoracic Patagium Wing Membrane (partner = pelvis for 3-vertex airfoil web!)
+            (let [az1 (* side 1.48)
+                  az2 (* side 1.68)]
+              (HoxBudSpec.init 1 TopoDag.role-joint 1 TopoDag.role-patagium pelv false
+                               0.56 0.74 az1 0.24 az2 0.08 grd ph 0.0 4))
+          (if (= fate 5)
+            ;; Fate 5: Predatory Strike Stalk (Maw / Scythe / Heavy Crusher driven by Wolff stress!)
+            (let [on-tail (< hox-ap -0.45)
+                  par     (if on-tail (- sc 1) parent-node)
+                  rol-b   (if (> str-m 0.35)
+                            TopoDag.role-crusher
+                            (if (< pol-dv 0.0) TopoDag.role-scythe TopoDag.role-maw))
+                  az      (if on-tail 3.14159265 (* side 0.65))]
+              (HoxBudSpec.init par TopoDag.role-somite par rol-b par false
+                               0.44 0.42 az (if on-tail 0.84 0.32) (* az 0.5) 0.12 grd ph 0.0 5))
+            ;; Fate 6: Exocrine Alchemical Gland Sac (partner 0..2 = Acid / Fire / Cryo-LN2)
+            (let [elem (Int.clamp 0 2 (Double.to-int (* (+ pol-dv 1.3) 1.15)))
+                  az   (* side 0.32)]
+              (HoxBudSpec.init 0 TopoDag.role-somite 0 TopoDag.role-gland elem false
+                               0.20 0.24 az -0.32 0.0 -0.18 grd ph 0.12 6))))))))))))
+
+  ;; Speculative Dream-Bud Complexity-Hurdle Gate (`shaders_sim.carp` L3012-3016):
+  ;; Requires `best_bud_rew > best_base_rew + (0.05 + 0.010 * active_organs)` and `cooldown <= 0.05`.
+  (defn dream-bud-gain [best-base-rew best-bud-rew active-organs]
+    (let [hurdle (+ 0.05 (* 0.010 (Double.from-int active-organs)))]
+      (- best-bud-rew (+ best-base-rew hurdle))))
+
+  (defn accept-dream-bud? [dag best-base-rew best-bud-rew min-parent cooldown]
+    (and (<= cooldown 0.05)
+         (and (>= (TopoDag.find-bud-slot dag min-parent) 0)
+              (> (dream-bud-gain best-base-rew best-bud-rew (TopoDag.active-count dag)) 0.0))))
+
+  ;; Grafts `bud : (Ref HoxBudSpec)` into `dag : (Ref TopoDag)` AND performs bilateral sagittal
+  ;; mirror-twin induction (`-az_a`, `-az_b`, `-phase`) when attached to the central basal spine
+  ;; (`par_a < sagittal_spine_limit` and `role_b != role_gland`)!
+  ;; Returns the number of grafted organ segments (`0`, `2`, or `4`).
+  (defn graft-bud-with-bilateral! [nca dag bud sagittal-spine-limit force-bilateral? seed]
+    (let [ob    @(TopoDag.organ-base dag)
+          par-a @(HoxBudSpec.par-a bud)
+          sl1   (TopoDag.find-bud-slot dag par-a)]
+      (if (< sl1 0)
+        0
+        (let [id1   (+ ob sl1)
+              pt-a1 (let [p @(HoxBudSpec.part-a bud)] (if (>= p id1) (- id1 1) p))
+              pt-b1 (if @(HoxBudSpec.self-part-b bud) id1 @(HoxBudSpec.part-b bud))
+              ph    @(HoxBudSpec.phase bud)
+              ph-b1 (if (= @(HoxBudSpec.role-a bud) TopoDag.role-soma) (- 0.0 ph) ph)]
+          (do
+            (ignore (TopoDag.set-organ! dag sl1 par-a @(HoxBudSpec.role-a bud) pt-a1
+                                        @(HoxBudSpec.len-a bud) @(HoxBudSpec.az-a bud) @(HoxBudSpec.el-a bud)
+                                        0.74 @(HoxBudSpec.grade bud) ph))
+            (ignore (TopoDag.set-organ! dag (+ sl1 1) id1 @(HoxBudSpec.role-b bud) pt-b1
+                                        @(HoxBudSpec.len-b bud) @(HoxBudSpec.az-b bud) @(HoxBudSpec.el-b bud)
+                                        0.78 @(HoxBudSpec.grade bud) ph-b1))
+            (let [can-mirror (and (< par-a sagittal-spine-limit)
+                                  (/= @(HoxBudSpec.role-b bud) TopoDag.role-gland))
+                  do-mirror  (and can-mirror
+                                  (or force-bilateral?
+                                      (< (nn-pcg-u01 (+ seed 91)) @(HoxNca.sym-prob nca))))]
+              (if (not do-mirror)
+                2
+                (let [sl2 (TopoDag.find-bud-slot dag par-a)]
+                  (if (< sl2 0)
+                    2
+                    (let [id2   (+ ob sl2)
+                          pt-a2 (let [p @(HoxBudSpec.part-a bud)] (if (>= p id2) (- id2 1) p))
+                          pt-b2 (if @(HoxBudSpec.self-part-b bud) id2 @(HoxBudSpec.part-b bud))
+                          nph   (- 0.0 ph)]
+                      (do
+                        (ignore (TopoDag.set-organ! dag sl2 par-a @(HoxBudSpec.role-a bud) pt-a2
+                                                    @(HoxBudSpec.len-a bud) (- 0.0 @(HoxBudSpec.az-a bud)) @(HoxBudSpec.el-a bud)
+                                                    0.74 @(HoxBudSpec.grade bud) nph))
+                        (ignore (TopoDag.set-organ! dag (+ sl2 1) id2 @(HoxBudSpec.role-b bud) pt-b2
+                                                    @(HoxBudSpec.len-b bud) (- 0.0 @(HoxBudSpec.az-b bud)) @(HoxBudSpec.el-b bud)
+                                                    0.78 @(HoxBudSpec.grade bud) nph))
+                        4)))))))))))
+)

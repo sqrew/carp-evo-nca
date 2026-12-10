@@ -1,0 +1,242 @@
+;; =============================================================================
+;; carp-evo-nca / evo_pop.carp
+;; Steady-State Tournament & Alpha-Replacement Population Manager, Prior-Anchored
+;; Baldwin/Lamarck Weight Inheritance, Log-Normal + Saltational Stature Mutation,
+;; & `wave_lenia` Edge-of-Chaos Viability Probe Calibrator (`EvoPop`)!
+;; =============================================================================
+
+(load-once "hox_nca.carp")
+
+(deftype EvoMember [
+  hidden      NnLinear
+  readout     NnLinear
+  hox         HoxNca
+  dag         TopoDag
+  fitness     Double
+  stature-m   Double
+  age         Double
+  generation  Int
+  alive       Bool
+])
+
+(deftype EvoPop [
+  pop-size     Int
+  anchor-k     Double ;; Homeostatic innate-prior pull on Baldwin/Lamarck inheritance (e.g. 0.08)
+  mut-rate     Double
+  saltate-prob Double
+  members      (Array EvoMember)
+])
+
+(defmodule EvoPop
+  ;; Spectral / Lenia multi-family hidden activation (`0 = tanh`, `1 = sin(2.15*z)`, `2 = Gaussian bump`)
+  (defn eval-spec-act [z act-mode]
+    (if (= act-mode 0)
+      (Double.tanh (NnAct.clamp-val z -9.0 9.0))
+      (if (= act-mode 1)
+        (Double.sin (* z 2.15))
+        (let [z2 (NnAct.clamp-val (* z z) 0.0 16.0)]
+          (- (* 2.0 (Double.exp (* -0.5 z2))) 1.0)))))
+
+  ;; Default 8D `wave_lenia` synthetic core vs rim viability probes (`wave_lenia/src/shaders_sim.carp` L1526-1529)
+  (defn default-core-probe8 []
+    [0.05 0.38 0.55 -0.05 0.00 -0.22 0.00 0.60])
+
+  (defn default-rim-probe8 []
+    [-0.95 -0.55 -0.75 0.12 0.00 0.46 0.00 -0.26])
+
+  ;; Pre-bias readout dot product `sum_j W2[out_ch, j] * act(W1 * probe + b1)_j`
+  (defn eval-probe-prebias [hidden-lin readout-lin out-ch act-mode probe-in]
+    (let [z-vec (NnLinear.forward hidden-lin probe-in)
+          hd    @(NnLinear.out-dim hidden-lin)
+          acc   0.0]
+      (do
+        (for [j 0 hd]
+          (let [hj (eval-spec-act @(Array.unsafe-nth &z-vec j) act-mode)
+                wj (NnLinear.get-weight readout-lin out-ch j)]
+            (set! acc (+ acc (* wj hj)))))
+        acc)))
+
+  (defn eval-probe [hidden-lin readout-lin out-ch act-mode probe-in]
+    (+ (eval-probe-prebias hidden-lin readout-lin out-ch act-mode probe-in)
+       (NnLinear.get-bias readout-lin out-ch)))
+
+  ;; `wave_lenia` Edge-of-Chaos Viability Probe Calibrator (`calibrate-net-probes!`):
+  ;;   1. Flips inverted readout polarity if `v_core < v_rim`
+  ;;   2. Rescues dead/attenuated dynamic range until `v_core - v_rim >= 0.75`
+  ;;   3. Centers output bias `b2[out_ch] = clamp(0.14 - 0.5 * (v_core + v_rim), -2.0, 2.0)`
+  ;;      so living core > 0 and vacuum rim < 0!
+  (defn calibrate-net-probes! [hidden-lin readout-lin out-ch act-mode probe-core probe-rim]
+    (let [hd     @(NnLinear.out-dim hidden-lin)
+          v-core (eval-probe-prebias hidden-lin readout-lin out-ch act-mode probe-core)
+          v-rim  (eval-probe-prebias hidden-lin readout-lin out-ch act-mode probe-rim)]
+      (do
+        ;; 1. Polarity rescue
+        (when (< v-core v-rim)
+          (do
+            (for [j 0 hd]
+              (NnLinear.set-weight! readout-lin out-ch j
+                (- 0.0 (NnLinear.get-weight readout-lin out-ch j))))
+            (set! v-core (- 0.0 v-core))
+            (set! v-rim  (- 0.0 v-rim))))
+
+        ;; 2. Dead-span gain rescue (up to 4 bounded passes of `min(2.6, 0.94 / max(0.16, span))`
+        ;;    rescues both mild attenuation in 1 pass matching WGSL and near-zero `1e-2` weights!)
+        (for [pass-i 0 4]
+          (let [span (- v-core v-rim)]
+            (when (< span 0.75)
+              (let [denom (if (> span 0.16) span 0.16)
+                    raw-b (/ 0.94 denom)
+                    boost (if (< raw-b 2.6) raw-b 2.6)]
+                (do
+                  (for [j 0 hd]
+                    (NnLinear.set-weight! readout-lin out-ch j
+                      (* (NnLinear.get-weight readout-lin out-ch j) boost)))
+                  (set! v-core (* v-core boost))
+                  (set! v-rim  (* v-rim  boost)))))))
+
+        ;; 3. Output bias calibration
+        (let [b-cal (NnAct.clamp-val (- 0.14 (* 0.5 (+ v-core v-rim))) -2.0 2.0)]
+          (NnLinear.set-bias! readout-lin out-ch b-cal)))))
+
+  ;; Prior-Anchored Baldwin/Lamarck Weight Inheritance (`shaders_sim.carp` L6498-6544):
+  ;;   w_child = clamp(mix(parent_learned_w, innate_prior_w, anchor_k) + mutation, -w_clip, w_clip)
+  (defn inherit-baldwin-lamarck! [parent-lin child-lin anchor-k mut-sigma w-clip b-clip seed]
+    (let [in-d  @(NnLinear.in-dim parent-lin)
+          out-d @(NnLinear.out-dim parent-lin)
+          ist   @(NnLinear.in-stride parent-lin)
+          pw    (NnLinear.weights parent-lin)
+          pb    (NnLinear.bias parent-lin)
+          pwp   (NnLinear.w-prior parent-lin)
+          pbp   (NnLinear.b-prior parent-lin)
+          cw    (NnLinear.weights child-lin)
+          cb    (NnLinear.bias child-lin)
+          cwp   (NnLinear.w-prior child-lin)
+          cbp   (NnLinear.b-prior child-lin)]
+      (for [o 0 out-d]
+        (let [row-off (* o ist)
+              bp-val  @(Array.unsafe-nth pbp o)
+              bl-val  @(Array.unsafe-nth pb o)
+              bjit    (* (nn-pcg-sym (+ (* seed 277803737) (* o 73856093))) (* mut-sigma 0.25))
+              bnxt    (NnAct.clamp-val (+ (NnAct.mix-val bl-val bp-val anchor-k) bjit)
+                                       (- 0.0 b-clip) b-clip)]
+          (do
+            (Array.aset! cbp o bp-val)
+            (Array.aset! cb  o bnxt)
+            (for [i 0 in-d]
+              (let [idx    (+ row-off i)
+                    wp-val @(Array.unsafe-nth pwp idx)
+                    wl-val @(Array.unsafe-nth pw  idx)
+                    wjit   (* (nn-pcg-sym (+ (* seed 747796405) (+ (* o 19349663) (* i 83492791)))) mut-sigma)
+                    wnxt   (NnAct.clamp-val (+ (NnAct.mix-val wl-val wp-val anchor-k) wjit)
+                                            (- 0.0 w-clip) w-clip)]
+                (do
+                  (Array.aset! cwp idx wp-val)
+                  (Array.aset! cw  idx wnxt)))))))))
+
+  ;; Heavy-tailed biological stature roll (`0.30 m` Pygmy Mite .. `10.80 m` Kaiju Colossus!)
+  ;; (`shaders_common.carp` L592-608)
+  (defn roll-saltational-stature [mut-rate morph-burst? seed]
+    (let [u       (nn-pcg-u01 seed)
+          v       (nn-pcg-u01 (+ seed 19))
+          k-boost (+ (NnAct.clamp-val (* (- mut-rate 1.0) 0.05) -0.02 0.10)
+                     (if morph-burst? 0.08 0.0))]
+      (if (< u 0.18)
+        (+ 0.30 (* v 0.28))
+        (if (< u (- 0.60 k-boost))
+          (+ 0.78 (* v 0.68))
+          (if (< u (- 0.82 (* k-boost 0.8)))
+            (+ 1.75 (* v 1.45))
+            (if (< u (- 0.93 (* k-boost 0.5)))
+              (+ 3.50 (* v 2.70))
+              (+ 7.80 (* v 3.00))))))))
+
+  ;; Log-normal stature drift + heavy-tailed saltational leap (`shaders_sim.carp` L6558-6562)
+  (defn mutate-stature [parent-stature mut-rate saltate-prob seed]
+    (let [p-safe (if (> parent-stature 0.15) parent-stature 1.20)]
+      (if (< (nn-pcg-u01 (+ seed 7)) (* saltate-prob mut-rate))
+        (roll-saltational-stature mut-rate false (+ seed 31))
+        (let [drift (Double.exp (* (nn-pcg-sym (+ seed 43)) (* 0.28 mut-rate)))]
+          (NnAct.clamp-val (* p-safe drift) 0.28 10.80)))))
+
+  (defn new [pop-size in-dim hidden-dim out-dim organ-base max-organs seed]
+    (let [ps      (if (>= pop-size 2) pop-size 4)
+          members (Array.allocate ps)]
+      (do
+        (for [s 0 ps]
+          (let [sd (+ seed (* s 1009))
+                h  (NnLinear.new-xavier in-dim hidden-dim sd)
+                r  (NnLinear.new-xavier hidden-dim out-dim (+ sd 37))
+                hx (HoxNca.new-default (+ sd 73))
+                dg (TopoDag.new organ-base max-organs)
+                st (roll-saltational-stature 1.0 false (+ sd 113))]
+            (Array.aset-uninitialized! &members s
+              (EvoMember.init h r hx dg 0.0 st 0.0 0 true))))
+        (EvoPop.init ps 0.08 1.0 0.10 members))))
+
+  ;; `k-way` tournament selection over living population members (excluding `exclude-slot`)
+  (defn tournament-select [pop k-way exclude-slot seed]
+    (let [ps      @(EvoPop.pop-size pop)
+          kt      (if (> k-way 1) k-way 4)
+          members (EvoPop.members pop)
+          best-i  -1
+          best-f  -1000000000.0]
+      (do
+        (for [t 0 kt]
+          (let [u    (nn-pcg-u01 (+ (* seed 747796405) (* t 99194853)))
+                cand (Int.clamp 0 (- ps 1) (Double.to-int (* u (Double.from-int ps))))
+                mem  (Array.unsafe-nth members cand)]
+            (when (and (/= cand exclude-slot)
+                       (and @(EvoMember.alive mem)
+                            (> @(EvoMember.fitness mem) best-f)))
+              (do
+                (set! best-f @(EvoMember.fitness mem))
+                (set! best-i cand)))))
+        (if (>= best-i 0)
+          best-i
+          (Int.mod (+ exclude-slot 1) ps)))))
+
+  ;; Steady-state / alpha-replacement reproduction into `victim-slot`:
+  ;;   - If `alpha-parent >= 0` (and living, `!= victim-slot`), performs direct alpha replacement!
+  ;;   - Otherwise runs `6-way` tournament selection.
+  ;;   - Applies prior-anchored Baldwin/Lamarck inheritance to `hidden`, `readout`, and `hox.regulator`,
+  ;;     mutates stature, copies & sanitizes `TopoDag`, and optionally runs `calibrate-net-probes!`!
+  (defn reproduce-into-slot! [pop victim-slot alpha-parent act-mode probe-core probe-rim calibrate? seed]
+    (let [ps       @(EvoPop.pop-size pop)
+          members  (EvoPop.members pop)
+          par-idx  (if (and (>= alpha-parent 0)
+                            (and (< alpha-parent ps)
+                                 (and (/= alpha-parent victim-slot)
+                                      @(EvoMember.alive (Array.unsafe-nth members alpha-parent)))))
+                     alpha-parent
+                     (tournament-select pop 6 victim-slot seed))
+          anc      @(EvoPop.anchor-k pop)
+          mut-r    @(EvoPop.mut-rate pop)
+          mut-sig  (* 0.08 mut-r)
+          ;; Copy parent components first so `par-idx` and `victim-slot` never alias mutably
+          p-mem    (Array.unsafe-nth members par-idx)
+          p-hid    @(EvoMember.hidden p-mem)
+          p-out    @(EvoMember.readout p-mem)
+          p-hox    @(EvoMember.hox p-mem)
+          p-dag    @(EvoMember.dag p-mem)
+          p-stat   @(EvoMember.stature-m p-mem)
+          p-gen    @(EvoMember.generation p-mem)
+          c-mem    (Array.unsafe-nth members victim-slot)]
+      (do
+        (inherit-baldwin-lamarck! &p-hid (EvoMember.hidden c-mem) anc mut-sig 3.4 1.6 (+ seed 101))
+        (inherit-baldwin-lamarck! &p-out (EvoMember.readout c-mem) anc mut-sig 3.4 1.6 (+ seed 203))
+        (inherit-baldwin-lamarck! (HoxNca.regulator &p-hox)
+                                  (HoxNca.regulator (EvoMember.hox c-mem))
+                                  0.05 (* mut-sig 0.48) 2.8 1.4 (+ seed 307))
+        (when calibrate?
+          (calibrate-net-probes! (EvoMember.hidden c-mem) (EvoMember.readout c-mem)
+                                 0 act-mode probe-core probe-rim))
+        (TopoDag.sanitize-parents! &p-dag (- @(TopoDag.organ-base &p-dag) 1))
+        (EvoMember.set-dag! c-mem p-dag)
+        (EvoMember.set-stature-m! c-mem
+          (mutate-stature p-stat mut-r @(EvoPop.saltate-prob pop) (+ seed 409)))
+        (EvoMember.set-fitness! c-mem 0.0)
+        (EvoMember.set-age! c-mem 0.0)
+        (EvoMember.set-generation! c-mem (+ p-gen 1))
+        (EvoMember.set-alive! c-mem true)
+        par-idx)))
+)

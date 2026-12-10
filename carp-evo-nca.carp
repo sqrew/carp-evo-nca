@@ -1,0 +1,14 @@
+;; =============================================================================
+;; carp-evo-nca / carp-evo-nca.carp
+;; Umbrella Module for `carp-evo-nca` (loads `../carp-nn/carp-nn.carp`):
+;;   1. `topo_dag.carp` — 18-Bit `pack-topo` Organ DAG, Cycle Sanitizer & Subtree Severing
+;;   2. `hox_nca.carp`  — Evolvable `F x C` Hox / Graph-NCA Regulator & Bilateral Induction
+;;   3. `evo_pop.carp`  — Baldwin/Lamarck Inheritance, Stature Mutation & Probe Calibrator
+;;   4. `evo_wgsl.carp` — Composable Dawn/Tint-Strict WGSL Codecs & Compute Generators
+;; =============================================================================
+
+(load-once "../carp-nn/carp-nn.carp")
+(load-once "topo_dag.carp")
+(load-once "hox_nca.carp")
+(load-once "evo_pop.carp")
+(load-once "evo_wgsl.carp")
