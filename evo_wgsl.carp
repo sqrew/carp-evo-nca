@@ -1,11 +1,12 @@
 ;; =============================================================================
 ;; carp-evo-nca / evo_wgsl.carp
 ;; Composable Dawn/Tint-Strict WebGPU (`WGSL`) Codecs & Compute Kernels (`EvoWGSL`):
-;;   1. 18-bit `evo_pack_topo` / `evo_topo_parent` / `evo_topo_role` / `evo_topo_partner`
-;;      + transitive `evo_sever_subtree_mask`
-;;   2. `8 x 4` Hox / Graph-NCA morphogen differentiation & bilateral mirror-twin budding
-;;   3. Prior-anchored Baldwin/Lamarck weight inheritance + heavy-tailed stature mutation
-;;   4. `wave_lenia` Edge-of-Chaos Viability Probe Calibrator (`evo_calibrate_probes`)
+;;   1. 18-bit `evo_pack_topo` / `evo_topo_parent` / `evo_topo_kind` / `evo_topo_partner`
+;;      + transitive DAG subtree severing mask
+;;   2. Parameterized `F x C` `GraphNca` positional/signal differentiation &
+;;      configurable symmetric twin grafting (`graph-nca-topo-compute-wgsl-cfg`)
+;;   3. Prior-anchored weight inheritance + configurable log-scale mutation +
+;;      Active/Quiescent Contrast Probe Calibrator (`inheritance-calibrator-compute-wgsl-cfg`)
 ;; =============================================================================
 
 (load-once "../carp-nn/nn_wgsl.carp")
@@ -15,15 +16,15 @@
     (String.concat &[
       (NnWGSL.prelude-wgsl)
       @"
-fn evo_pack_topo(parent_id: u32, role_id: u32, partner_id: u32) -> f32 {
-  return f32((clamp(parent_id, 0u, 127u)) | (clamp(role_id, 0u, 15u) << 7u) | (clamp(partner_id, 0u, 127u) << 11u));
+fn evo_pack_topo(parent_id: u32, kind_id: u32, partner_id: u32) -> f32 {
+  return f32((clamp(parent_id, 0u, 127u)) | (clamp(kind_id, 0u, 15u) << 7u) | (clamp(partner_id, 0u, 127u) << 11u));
 }
 
 fn evo_topo_parent(code_f: f32) -> u32 {
   return u32(max(code_f, 0.0) + 0.5) & 127u;
 }
 
-fn evo_topo_role(code_f: f32) -> u32 {
+fn evo_topo_kind(code_f: f32) -> u32 {
   return (u32(max(code_f, 0.0) + 0.5) >> 7u) & 15u;
 }
 
@@ -31,22 +32,26 @@ fn evo_topo_partner(code_f: f32) -> u32 {
   return (u32(max(code_f, 0.0) + 0.5) >> 11u) & 127u;
 }
 
-fn evo_eval_hox_morphogens(u_ap: f32, dv_cue: f32, mean_stress: f32, wound_sig: f32, meta_hz: f32) -> vec4<f32> {
-  let u      = clamp(u_ap, 0.0, 1.0);
-  let hox_ap = clamp((1.0 - 2.0 * u) + 0.35 * cos(u * NN_TAU_F * clamp(meta_hz, 0.5, 3.0)), -1.4, 1.4);
-  let pol_dv = clamp(dv_cue, -1.3, 1.3);
-  let str_m  = clamp((mean_stress - 0.42) * 2.2, -1.2, 1.4);
-  return vec4<f32>(hox_ap, pol_dv, str_m, clamp(wound_sig, -0.5, 1.8));
+fn evo_eval_positional_features4(u_coord: f32, sig1: f32, sig2: f32, sig3: f32, wave_hz: f32) -> vec4<f32> {
+  let u    = clamp(u_coord, 0.0, 1.0);
+  let pos0 = clamp((1.0 - 2.0 * u) + 0.35 * cos(u * NN_TAU_F * clamp(wave_hz, 0.0, 16.0)), -2.5, 2.5);
+  return vec4<f32>(pos0, clamp(sig1, -2.5, 2.5), clamp(sig2, -2.5, 2.5), clamp(sig3, -2.5, 2.5));
 }
 
-fn evo_roll_stature_m(rng: ptr<function, u32>, mut_rate: f32) -> f32 {
-  let u       = nn_rand01(rng);
-  let k_boost = clamp((mut_rate - 1.0) * 0.05, -0.02, 0.10);
-  if (u < 0.18)               { return 0.30 + nn_rand01(rng) * 0.28; }
-  if (u < (0.60 - k_boost))   { return 0.78 + nn_rand01(rng) * 0.68; }
-  if (u < (0.82 - k_boost))   { return 1.75 + nn_rand01(rng) * 1.45; }
-  if (u < (0.93 - k_boost))   { return 3.50 + nn_rand01(rng) * 2.70; }
-  return 7.80 + nn_rand01(rng) * 3.00;
+fn evo_mutate_log_scale(
+  parent_scale: f32,
+  min_s: f32,
+  max_s: f32,
+  drift_sig: f32,
+  saltate_p: f32,
+  rng: ptr<function, u32>
+) -> f32 {
+  if (nn_rand01(rng) < saltate_p) {
+    let u = nn_rand01(rng);
+    return exp(mix(log(max(min_s, 1e-3)), log(max(max_s, min_s * 1.1)), u));
+  }
+  let cur = clamp(parent_scale, min_s, max_s);
+  return clamp(cur * exp(nn_rand_sym(rng) * drift_sig), min_s, max_s);
 }
 
 fn evo_spec_act4(z: vec4<f32>, act_mode: f32) -> vec4<f32> {
@@ -57,93 +62,135 @@ fn evo_spec_act4(z: vec4<f32>, act_mode: f32) -> vec4<f32> {
 "
     ]))
 
-  ;; Compute shader 1: Hox / Graph-NCA morphogen evaluation, bilateral mirror-twin budding & DAG severing
-  (defn hox-topo-compute-wgsl []
-    (String.concat &[
-      (evo-lib-wgsl)
-      @"
-@group(0) @binding(0) var<storage, read>       hox_weights : array<vec4<f32>>;
-@group(0) @binding(1) var<storage, read>       morph_in    : array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read_write> organ_dag   : array<vec4<f32>>;
-
-const EVO_ORGAN_BASE : u32 = 58u;
+  ;; Compute shader 1: Parameterized `F x C` Graph-NCA evaluation, symmetric twin grafting & DAG severing
+  (defn graph-nca-topo-compute-wgsl-cfg [chan-vec4s n-fates node-base]
+    (let [cv (Int.clamp 1 16 chan-vec4s)
+          nf (Int.clamp 2 32 n-fates)
+          nb (Int.clamp 1 90 node-base)]
+      (String.concat &[
+        (evo-lib-wgsl)
+        @"
+const EVO_CHAN_V4    : u32 = " (Int.str cv) @"u;
+const EVO_N_FATES    : u32 = " (Int.str nf) @"u;
+const EVO_NODE_BASE  : u32 = " (Int.str nb) @"u;
 const EVO_DAG_STRIDE : u32 = 64u;
+
+@group(0) @binding(0) var<storage, read>       nca_weights : array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read>       rule_table  : array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read>       signals_in  : array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> topo_dag    : array<vec4<f32>>;
 
 @compute @workgroup_size(64)
 fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let s    = gid.x;
-  let db   = s * EVO_DAG_STRIDE;
-  let hw   = s * 8u;
-  let cue  = morph_in[s];
-  var rng  = nn_pcg_hash(s * 747796405u + 91u);
+  let s      = gid.x;
+  let db     = s * EVO_DAG_STRIDE;
+  let w_base = s * (EVO_N_FATES * EVO_CHAN_V4);
+  let s_base = s * EVO_CHAN_V4;
+  var rng    = nn_pcg_hash(s * 747796405u + 91u);
 
-  let cm = evo_eval_hox_morphogens(cue.x, cue.y, cue.z, cue.w, 1.5);
+  var feat : array<vec4<f32>, EVO_CHAN_V4>;
+  let raw0 = signals_in[s_base];
+  feat[0]  = evo_eval_positional_features4(raw0.x, raw0.y, raw0.z, raw0.w, 1.5);
+  for (var c = 1u; c < EVO_CHAN_V4; c = c + 1u) {
+    feat[c] = clamp(signals_in[s_base + c], vec4<f32>(-2.5), vec4<f32>(2.5));
+  }
+
   var best_fate = 0u;
   var best_act  = -1e9;
-  for (var fk = 0u; fk < 8u; fk = fk + 1u) {
-    let logit = dot(hox_weights[hw + fk], cm) + nn_rand_sym(&rng) * 0.15;
+  for (var fk = 0u; fk < EVO_N_FATES; fk = fk + 1u) {
+    var logit = nn_rand_sym(&rng) * 0.15;
+    for (var c = 0u; c < EVO_CHAN_V4; c = c + 1u) {
+      logit += dot(nca_weights[w_base + fk * EVO_CHAN_V4 + c], feat[c]);
+    }
     if (logit > best_act) {
       best_act  = logit;
       best_fate = fk;
     }
   }
 
-  let role_a = select(2u, 1u, best_fate == 0u || best_fate == 5u);
-  let role_b = select(3u, 15u, best_fate == 3u);
-  let az_a   = 0.85;
-  let ph     = 0.42;
+  // Rule descriptor per fate: (kind_a, kind_b, scale_a, scale_b), (orient_a, orient_b, gain, sym_mode)
+  let r_cfg0  = rule_table[best_fate * 2u + 0u];
+  let r_cfg1  = rule_table[best_fate * 2u + 1u];
+  let kind_a  = u32(clamp(r_cfg0.x, 0.0, 15.0));
+  let kind_b  = u32(clamp(r_cfg0.y, 0.0, 15.0));
+  let sc_a    = max(r_cfg0.z, 0.10);
+  let sc_b    = max(r_cfg0.w, 0.10);
+  let oa      = r_cfg1.x;
+  let ob      = r_cfg1.y;
+  let gain    = clamp(r_cfg1.z, 0.10, 1.0);
+  let sym_ph  = select(1.0, -1.0, r_cfg1.w < 1.5);
+  let ph      = 0.42;
 
-  // Graft primary bud (slots 0, 1) + bilateral sagittal mirror-twin (slots 2, 3)!
-  organ_dag[db + 0u] = vec4<f32>(evo_pack_topo(1u, role_a, 1u), 0.48, az_a, 0.22);
-  organ_dag[db + 1u] = vec4<f32>(0.48, 0.74, 0.85, ph);
-  organ_dag[db + 2u] = vec4<f32>(evo_pack_topo(EVO_ORGAN_BASE + 0u, role_b, 1u), 0.52, az_a, -0.55);
-  organ_dag[db + 3u] = vec4<f32>(0.52, 0.78, 0.85, ph);
+  // Graft primary 2-node motif (slots 0, 1) + symmetric twin (slots 2, 3)
+  topo_dag[db + 0u] = vec4<f32>(evo_pack_topo(1u, kind_a, 1u), sc_a, oa, ob);
+  topo_dag[db + 1u] = vec4<f32>(sc_a, 0.74, gain, ph);
+  topo_dag[db + 2u] = vec4<f32>(evo_pack_topo(EVO_NODE_BASE + 0u, kind_b, 1u), sc_b, oa * 0.75, -ob);
+  topo_dag[db + 3u] = vec4<f32>(sc_b, 0.78, gain, ph);
 
-  organ_dag[db + 4u] = vec4<f32>(evo_pack_topo(1u, role_a, 1u), 0.48, -az_a, 0.22);
-  organ_dag[db + 5u] = vec4<f32>(0.48, 0.74, 0.85, -ph);
-  organ_dag[db + 6u] = vec4<f32>(evo_pack_topo(EVO_ORGAN_BASE + 2u, role_b, 1u), 0.52, -az_a, -0.55);
-  organ_dag[db + 7u] = vec4<f32>(0.52, 0.78, 0.85, -ph);
+  topo_dag[db + 4u] = vec4<f32>(evo_pack_topo(1u, kind_a, 1u), sc_a, -oa, ob);
+  topo_dag[db + 5u] = vec4<f32>(sc_a, 0.74, gain, ph * sym_ph);
+  topo_dag[db + 6u] = vec4<f32>(evo_pack_topo(EVO_NODE_BASE + 2u, kind_b, 1u), sc_b, -oa * 0.75, -ob);
+  topo_dag[db + 7u] = vec4<f32>(sc_b, 0.78, gain, ph * sym_ph);
 
-  // Transitive subtree sever check from slot 0 (bits 0 and 1 severed, bits 2 and 3 intact!)
+  // Transitive subtree sever check from slot 0 (bits 0 and 1 severed, bits 2 and 3 intact)
   var sev_mask = 1u;
   for (var k = 1u; k < 4u; k = k + 1u) {
-    let pr = evo_topo_parent(organ_dag[db + k * 2u].x);
-    if (pr >= EVO_ORGAN_BASE) {
-      let ps = pr - EVO_ORGAN_BASE;
+    let pr = evo_topo_parent(topo_dag[db + k * 2u].x);
+    if (pr >= EVO_NODE_BASE) {
+      let ps = pr - EVO_NODE_BASE;
       if ((sev_mask & (1u << ps)) != 0u) {
         sev_mask = sev_mask | (1u << k);
       }
     }
   }
-  organ_dag[db + 63u] = vec4<f32>(f32(best_fate), f32(sev_mask), evo_roll_stature_m(&rng, 1.0), 1.0);
+  let next_scale = evo_mutate_log_scale(1.0, 0.25, 4.0, 0.24, 0.10, &rng);
+  topo_dag[db + 63u] = vec4<f32>(f32(best_fate), f32(sev_mask), next_scale, 1.0);
 }
 "
-    ]))
+      ])))
 
-  ;; Compute shader 2: Prior-Anchored Baldwin/Lamarck Inheritance + `wave_lenia` Edge-of-Chaos Probe Calibrator!
-  (defn lamarck-calibrator-compute-wgsl []
-    (String.concat &[
-      (evo-lib-wgsl)
-      @"
-const EVO_BRAIN_STRIDE : u32 = 72u;
+  (defn graph-nca-topo-compute-wgsl []
+    (graph-nca-topo-compute-wgsl-cfg 2 6 32))
+
+  ;; Compute shader 2: Parameterized Prior-Anchored Weight Inheritance + Active/Quiescent Contrast Probe Calibrator
+  (defn inheritance-calibrator-compute-wgsl-cfg [in-vec4s hidden-vec4s]
+    (let [iv      (Int.clamp 1 16 in-vec4s)
+          hv      (Int.clamp 1 16 hidden-vec4s)
+          n-hid   (* hv 4)
+          w1-vecs (* n-hid iv)
+          b1-off  w1-vecs
+          w2-off  (+ b1-off hv)
+          b2-off  (+ w2-off hv)
+          stride  (+ b2-off 1)]
+      (String.concat &[
+        (evo-lib-wgsl)
+        @"
+const EVO_IN_V4      : u32 = " (Int.str iv) @"u;
+const EVO_HID_V4     : u32 = " (Int.str hv) @"u;
+const EVO_B1_OFF     : u32 = " (Int.str b1-off) @"u;
+const EVO_W2_OFF     : u32 = " (Int.str w2-off) @"u;
+const EVO_B2_OFF     : u32 = " (Int.str b2-off) @"u;
+const EVO_NET_STRIDE : u32 = " (Int.str stride) @"u;
 
 @group(0) @binding(0) var<storage, read>       parent_buf : array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read>       prior_buf  : array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read_write> child_buf  : array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read>       probes_in  : array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> child_buf  : array<vec4<f32>>;
 
-fn evo_eval_probe(b_off: u32, in0: vec4<f32>, in1: vec4<f32>, act_mode: f32) -> f32 {
+fn evo_eval_probe_cfg(b_off: u32, p_base: u32, act_mode: f32) -> f32 {
   var acc = 0.0;
-  for (var g = 0u; g < 4u; g = g + 1u) {
-    let r0 = b_off + g * 4u;
-    let r1 = r0 + 16u;
-    let z  = vec4<f32>(
-      dot(child_buf[r0 + 0u], in0) + dot(child_buf[r1 + 0u], in1),
-      dot(child_buf[r0 + 1u], in0) + dot(child_buf[r1 + 1u], in1),
-      dot(child_buf[r0 + 2u], in0) + dot(child_buf[r1 + 2u], in1),
-      dot(child_buf[r0 + 3u], in0) + dot(child_buf[r1 + 3u], in1)
-    ) + child_buf[b_off + 48u + g];
+  for (var g = 0u; g < EVO_HID_V4; g = g + 1u) {
+    var z = child_buf[b_off + EVO_B1_OFF + g];
+    for (var c = 0u; c < 4u; c = c + 1u) {
+      let row = g * 4u + c;
+      var s_row = 0.0;
+      for (var iv = 0u; iv < EVO_IN_V4; iv = iv + 1u) {
+        s_row += dot(child_buf[b_off + row * EVO_IN_V4 + iv], probes_in[p_base + iv]);
+      }
+      z[c] += s_row;
+    }
     let h = evo_spec_act4(z, act_mode);
-    acc = acc + dot(child_buf[b_off + 64u + g], h);
+    acc += dot(child_buf[b_off + EVO_W2_OFF + g], h);
   }
   return acc;
 }
@@ -151,43 +198,42 @@ fn evo_eval_probe(b_off: u32, in0: vec4<f32>, in1: vec4<f32>, act_mode: f32) -> 
 @compute @workgroup_size(64)
 fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let sid   = gid.x;
-  let b_off = sid * EVO_BRAIN_STRIDE;
+  let b_off = sid * EVO_NET_STRIDE;
   var rng   = nn_pcg_hash(sid * 83492791u + 17u);
 
-  // 1. Prior-anchored Baldwin/Lamarck weight inheritance (`mix(parent_learned, innate_prior, 0.08) + mut`)
-  for (var r = 0u; r < 69u; r = r + 1u) {
+  // 1. Prior-anchored weight inheritance (`mix(parent_learned, prior, 0.08) + mut`)
+  for (var r = 0u; r < EVO_NET_STRIDE; r = r + 1u) {
     let jit = vec4<f32>(nn_rand_sym(&rng), nn_rand_sym(&rng), nn_rand_sym(&rng), nn_rand_sym(&rng)) * 0.04;
     child_buf[b_off + r] = clamp(mix(parent_buf[b_off + r], prior_buf[r], 0.08) + jit, vec4<f32>(-3.4), vec4<f32>(3.4));
   }
 
-  // 2. Edge-of-Chaos Viability Probe Calibrator (`wave_lenia/src/shaders_sim.carp` L1524-1551)
-  let p_core0 = vec4<f32>( 0.05,  0.38,  0.55, -0.05);
-  let p_rim0  = vec4<f32>(-0.95, -0.55, -0.75,  0.12);
-  let p_core1 = vec4<f32>( 0.00, -0.22,  0.00,  0.60);
-  let p_rim1  = vec4<f32>( 0.00,  0.46,  0.00, -0.26);
-  var v_core  = evo_eval_probe(b_off, p_core0, p_core1, 0.0);
-  var v_rim   = evo_eval_probe(b_off, p_rim0,  p_rim1,  0.0);
+  // 2. Active vs Quiescent Contrast Viability Probe Calibrator
+  var v_high = evo_eval_probe_cfg(b_off, 0u, 0.0);
+  var v_low  = evo_eval_probe_cfg(b_off, EVO_IN_V4, 0.0);
 
-  if (v_core < v_rim) {
-    for (var g = 0u; g < 4u; g = g + 1u) {
-      child_buf[b_off + 64u + g] = -child_buf[b_off + 64u + g];
+  if (v_high < v_low) {
+    for (var g = 0u; g < EVO_HID_V4; g = g + 1u) {
+      child_buf[b_off + EVO_W2_OFF + g] = -child_buf[b_off + EVO_W2_OFF + g];
     }
-    v_core = -v_core;
-    v_rim  = -v_rim;
+    v_high = -v_high;
+    v_low  = -v_low;
   }
-  let span = v_core - v_rim;
+  let span = v_high - v_low;
   if (span < 0.75) {
     let boost = min(2.6, 0.94 / max(0.16, span));
-    for (var g = 0u; g < 4u; g = g + 1u) {
-      child_buf[b_off + 64u + g] = child_buf[b_off + 64u + g] * boost;
+    for (var g = 0u; g < EVO_HID_V4; g = g + 1u) {
+      child_buf[b_off + EVO_W2_OFF + g] = child_buf[b_off + EVO_W2_OFF + g] * boost;
     }
-    v_core = v_core * boost;
-    v_rim  = v_rim  * boost;
+    v_high = v_high * boost;
+    v_low  = v_low  * boost;
   }
-  var b2 = child_buf[b_off + 68u];
-  b2.w   = clamp(0.14 - 0.5 * (v_core + v_rim), -2.0, 2.0);
-  child_buf[b_off + 68u] = b2;
+  var b2 = child_buf[b_off + EVO_B2_OFF];
+  b2.x   = clamp(0.14 - 0.5 * (v_high + v_low), -2.0, 2.0);
+  child_buf[b_off + EVO_B2_OFF] = b2;
 }
 "
-    ]))
+      ])))
+
+  (defn inheritance-calibrator-compute-wgsl []
+    (inheritance-calibrator-compute-wgsl-cfg 2 4))
 )

@@ -1,61 +1,57 @@
 ;; =============================================================================
 ;; carp-evo-nca / topo_dag.carp
-;; 18-Bit Topological Organ DAG (`TopoDag`, `OrganGene`):
-;;   - Lossless 18-bit `pack-topo(parent:7, role:4, partner:7)` integer & float codec
-;;   - Strict DAG cycle/bounds parent sanitizer (`parent < organ_base + slot`)
-;;   - Reclaiming contiguous free-slot allocator (`find-bud-slot`)
-;;   - Transitive `O(N)` subtree cascade-severing returning a `Uint64` severed node mask!
-;;   - Live disuse apoptosis leaf pruning (`prune-disused-leaves!`)
+;; 18-Bit Topological Assembly / Graph DAG (`TopoDag`, `TopoNode`):
+;;   - Lossless 18-bit `pack-topo(parent:7, kind:4, partner:7)` integer & float codec
+;;   - Domain-agnostic 4-bit node `kind` IDs (`0..15`, generic structural constants
+;;     `kind-root`, `kind-link`, `kind-hinge`, `kind-effector`, `kind-sensor`,
+;;     `kind-surface`, `kind-conduit`, `kind-anchor` + arbitrary user `0..15` tags)
+;;   - Strict DAG cycle/bounds parent sanitizer (`parent < node_base + slot`)
+;;   - Reclaiming free-slot & contiguous pair allocators (`find-free-slot`, `find-bud-slot`)
+;;   - Transitive `O(N)` subtree cascade-severing returning a `Uint64` severed node mask
+;;   - Low-utilization leaf pruning (`prune-underutilized-leaves!`)
 ;; =============================================================================
 
 (load-once "../carp-nn/carp-nn.carp")
 
-(deftype OrganGene [
-  topo-code  Int
-  cur-len    Double
-  target-len Double
-  azim       Double
-  elev       Double
-  bone-use   Double
-  grade      Double
-  phase      Double
+(deftype TopoNode [
+  topo-code    Int
+  cur-scale    Double
+  target-scale Double
+  orient-a     Double
+  orient-b     Double
+  utilization  Double
+  gain         Double
+  phase        Double
 ])
 
 (deftype TopoDag [
-  organ-base Int
-  max-organs Int
-  n-organs   Int
-  genes      (Array OrganGene)
+  node-base        Int
+  max-nodes        Int
+  n-nodes          Int
+  tag-partner-mask Int ;; Bitmask of `kind` IDs (0..15) whose `partner` field is an arbitrary 0..127 tag
+  nodes            (Array TopoNode)
 ])
 
 (defmodule TopoDag
-  ;; 16 Procedural Organ Roles (`shaders_common.carp` L30-45)
-  (def role-soma      0)
-  (def role-somite    1)
-  (def role-joint     2)
-  (def role-gripper   3)
-  (def role-patagium  4)
-  (def role-spinneret 5)
-  (def role-maw       6)
-  (def role-scythe    7)
-  (def role-crusher   8)
-  (def role-carapace  9)
-  (def role-gland     10)
-  (def role-ocellus   11)
-  (def role-snoot     12)
-  (def role-tympanum  13)
-  (def role-syrinx    14)
-  (def role-antler    15)
+  ;; Generic structural node-kind constants (arbitrary user `0..15` kind IDs are equally valid)
+  (def kind-root     0)
+  (def kind-link     1)
+  (def kind-hinge    2)
+  (def kind-effector 3)
+  (def kind-sensor   4)
+  (def kind-surface  5)
+  (def kind-conduit  6)
+  (def kind-anchor   7)
 
-  ;; 18-bit `pack_topo(parent:7, role:4, partner:7)` codec (`0 .. 262143`, exact in f32 & f64!)
-  (defn pack-topo [parent role partner]
+  ;; 18-bit `pack-topo(parent:7, kind:4, partner:7)` codec (`0 .. 262143`, exact in f32 & f64)
+  (defn pack-topo [parent kind partner]
     (let [p0 (Int.clamp 0 127 parent)
-          r0 (Int.clamp 0 15  role)
+          k0 (Int.clamp 0 15  kind)
           p1 (Int.clamp 0 127 partner)]
-      (Int.bit-or p0 (Int.bit-or (Int.bit-shift-left r0 7) (Int.bit-shift-left p1 11)))))
+      (Int.bit-or p0 (Int.bit-or (Int.bit-shift-left k0 7) (Int.bit-shift-left p1 11)))))
 
-  (defn pack-topo-f [parent role partner]
-    (Double.from-int (pack-topo parent role partner)))
+  (defn pack-topo-f [parent kind partner]
+    (Double.from-int (pack-topo parent kind partner)))
 
   (defn code-from-f [code-f]
     (let [pos (if (> code-f 0.0) code-f 0.0)]
@@ -64,7 +60,7 @@
   (defn topo-parent [code]
     (Int.bit-and code 127))
 
-  (defn topo-role [code]
+  (defn topo-kind [code]
     (Int.bit-and (Int.bit-shift-right code 7) 15))
 
   (defn topo-partner [code]
@@ -73,112 +69,134 @@
   (defn topo-parent-f [code-f]
     (topo-parent (code-from-f code-f)))
 
-  (defn topo-role-f [code-f]
-    (topo-role (code-from-f code-f)))
+  (defn topo-kind-f [code-f]
+    (topo-kind (code-from-f code-f)))
 
   (defn topo-partner-f [code-f]
     (topo-partner (code-from-f code-f)))
 
-  (defn empty-gene []
-    (OrganGene.init 0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+  (defn empty-node []
+    (TopoNode.init 0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
 
-  (defn new [organ-base max-organs]
-    (let [mo    (Int.clamp 2 62 max-organs)
-          ob    (Int.clamp 1 90 organ-base)
-          genes (Array.allocate mo)]
+  (defn new [node-base max-nodes]
+    (let [mn    (Int.clamp 2 62 max-nodes)
+          nb    (Int.clamp 1 90 node-base)
+          nodes (Array.allocate mn)]
       (do
-        (for [i 0 mo]
-          (Array.aset-uninitialized! &genes i (empty-gene)))
-        (TopoDag.init ob mo 0 genes))))
+        (for [i 0 mn]
+          (Array.aset-uninitialized! &nodes i (empty-node)))
+        (TopoDag.init nb mn 0 0 nodes))))
 
-  (defn gene-active? [g]
-    (or (> @(OrganGene.cur-len g) 0.005)
-        (> @(OrganGene.target-len g) 0.005)))
+  (defn partner-is-tag? [dag kind]
+    (let [k0 (Int.clamp 0 15 kind)]
+      (/= (Int.bit-and @(TopoDag.tag-partner-mask dag) (Int.bit-shift-left 1 k0)) 0)))
+
+  (defn node-active? [nd]
+    (or (> @(TopoNode.cur-scale nd) 0.005)
+        (> @(TopoNode.target-scale nd) 0.005)))
 
   (defn slot-active? [dag slot]
-    (if (or (< slot 0) (>= slot @(TopoDag.n-organs dag)))
+    (if (or (< slot 0) (>= slot @(TopoDag.n-nodes dag)))
       false
-      (gene-active? (Array.unsafe-nth (TopoDag.genes dag) slot))))
+      (node-active? (Array.unsafe-nth (TopoDag.nodes dag) slot))))
 
   (defn active-count [dag]
-    (let [n     @(TopoDag.n-organs dag)
-          genes (TopoDag.genes dag)
+    (let [n     @(TopoDag.n-nodes dag)
+          nodes (TopoDag.nodes dag)
           cnt   0]
       (do
         (for [k 0 n]
-          (when (gene-active? (Array.unsafe-nth genes k))
+          (when (node-active? (Array.unsafe-nth nodes k))
             (set! cnt (+ cnt 1))))
         cnt)))
 
-  ;; Enforces strict topological DAG order (`parent < organ_base + k`) and valid basal anchor bounds
-  ;; (`basal_parent <= max_basal_idx`) so cycles and dangling indices are impossible!
-  (defn sanitize-parents! [dag max-basal-idx]
-    (let [ob    @(TopoDag.organ-base dag)
-          n     @(TopoDag.n-organs dag)
-          mb    (Int.clamp 0 (- ob 1) max-basal-idx)
-          genes (TopoDag.genes dag)]
+  ;; Enforces strict topological DAG order (`parent < node_base + k`) and valid anchor bounds
+  ;; (`anchor_parent <= max_anchor_idx`) so cycles and out-of-range references are impossible.
+  (defn sanitize-parents! [dag max-anchor-idx]
+    (let [nb    @(TopoDag.node-base dag)
+          n     @(TopoDag.n-nodes dag)
+          ma    (Int.clamp 0 (- nb 1) max-anchor-idx)
+          nodes (TopoDag.nodes dag)]
       (for [k 0 n]
-        (let [g (Array.unsafe-nth genes k)]
-          (when (gene-active? g)
-            (let [cd      @(OrganGene.topo-code g)
-                  max-par (- (+ ob k) 1)
+        (let [nd (Array.unsafe-nth nodes k)]
+          (when (node-active? nd)
+            (let [cd      @(TopoNode.topo-code nd)
+                  max-par (- (+ nb k) 1)
                   raw-pr  (topo-parent cd)
-                  rl      (topo-role cd)
+                  kd      (topo-kind cd)
                   raw-pt  (topo-partner cd)
                   pr1     (if (> raw-pr max-par) max-par raw-pr)
-                  pr2     (if (< pr1 ob) (if (> pr1 mb) mb pr1) pr1)
-                  pt1     (if (= rl role-gland)
-                            (Int.clamp 0 2 raw-pt)
-                            (let [mp (if (> raw-pt (+ ob k)) (+ ob k) raw-pt)]
-                              (if (< mp ob) (if (> mp mb) mb mp) mp)))]
-              (OrganGene.set-topo-code! g (pack-topo pr2 rl pt1))))))))
+                  pr2     (if (< pr1 nb) (if (> pr1 ma) ma pr1) pr1)
+                  pt1     (if (partner-is-tag? dag kd)
+                            (Int.clamp 0 127 raw-pt)
+                            (let [mp (if (> raw-pt (+ nb k)) (+ nb k) raw-pt)]
+                              (if (< mp nb) (if (> mp ma) ma mp) mp)))]
+              (TopoNode.set-topo-code! nd (pack-topo pr2 kd pt1))))))))
 
-  ;; Finds a contiguous 2-organ bud slot (`slot, slot + 1`) strictly downstream of `min-parent`,
-  ;; reclaiming dead/pruned gaps (`slot >= 2`) before growing `n-organs`. Returns `-1` if full.
-  (defn find-bud-slot [dag min-parent]
-    (let [ob    @(TopoDag.organ-base dag)
-          mo    @(TopoDag.max-organs dag)
-          n     @(TopoDag.n-organs dag)
-          genes (TopoDag.genes dag)
+  ;; Finds a single free node slot strictly downstream of `min-parent`, reclaiming inactive slots first.
+  (defn find-free-slot [dag min-parent]
+    (let [nb    @(TopoDag.node-base dag)
+          mn    @(TopoDag.max-nodes dag)
+          n     @(TopoDag.n-nodes dag)
+          nodes (TopoDag.nodes dag)
           found -1]
       (do
-        (for [rk 0 (- n 1)]
-          (when (and (< found 0) (> (+ ob rk) min-parent))
-            (let [ga (Array.unsafe-nth genes rk)
-                  gb (Array.unsafe-nth genes (+ rk 1))]
-              (when (and (not (gene-active? ga)) (not (gene-active? gb)))
-                (set! found rk)))))
+        (for [rk 0 n]
+          (when (and (< found 0) (> (+ nb rk) min-parent))
+            (when (not (node-active? (Array.unsafe-nth nodes rk)))
+              (set! found rk))))
         (if (>= found 0)
           found
-          (if (and (<= (+ n 2) mo) (> (+ ob n) min-parent))
+          (if (and (< n mn) (> (+ nb n) min-parent))
             n
             -1)))))
 
-  ;; Writes a single organ into `slot` (clamping `parent < organ_base + slot`)
-  (defn set-organ! [dag slot parent role partner len azim elev bone grade phase]
-    (let [ob @(TopoDag.organ-base dag)
-          mo @(TopoDag.max-organs dag)]
-      (if (or (< slot 0) (>= slot mo))
+  ;; Finds a contiguous 2-node expansion slot (`slot, slot + 1`) strictly downstream of `min-parent`,
+  ;; reclaiming inactive gaps before growing `n-nodes`. Returns `-1` if full.
+  (defn find-bud-slot [dag min-parent]
+    (let [nb    @(TopoDag.node-base dag)
+          mn    @(TopoDag.max-nodes dag)
+          n     @(TopoDag.n-nodes dag)
+          nodes (TopoDag.nodes dag)
+          found -1]
+      (do
+        (for [rk 0 (- n 1)]
+          (when (and (< found 0) (> (+ nb rk) min-parent))
+            (let [na (Array.unsafe-nth nodes rk)
+                  nb2 (Array.unsafe-nth nodes (+ rk 1))]
+              (when (and (not (node-active? na)) (not (node-active? nb2)))
+                (set! found rk)))))
+        (if (>= found 0)
+          found
+          (if (and (<= (+ n 2) mn) (> (+ nb n) min-parent))
+            n
+            -1)))))
+
+  ;; Writes a single node into `slot` (clamping `parent < node_base + slot`)
+  (defn set-node! [dag slot parent kind partner scale orient-a orient-b utilization gain phase]
+    (let [nb @(TopoDag.node-base dag)
+          mn @(TopoDag.max-nodes dag)]
+      (if (or (< slot 0) (>= slot mn))
         false
-        (let [max-par (- (+ ob slot) 1)
+        (let [max-par (- (+ nb slot) 1)
               pr      (Int.clamp 0 max-par parent)
-              pt      (if (= role role-gland)
+              pt      (if (partner-is-tag? dag kind)
                         (Int.clamp 0 127 partner)
-                        (Int.clamp 0 (+ ob slot) partner))
-              g       (OrganGene.init (pack-topo pr role pt) len len azim elev bone grade phase)]
+                        (Int.clamp 0 (+ nb slot) partner))
+              nd      (TopoNode.init (pack-topo pr kind pt) scale scale orient-a orient-b utilization gain phase)]
           (do
-            (Array.aset! (TopoDag.genes dag) slot g)
-            (when (> (+ slot 1) @(TopoDag.n-organs dag))
-              (TopoDag.set-n-organs! dag (+ slot 1)))
+            (Array.aset! (TopoDag.nodes dag) slot nd)
+            (when (> (+ slot 1) @(TopoDag.n-nodes dag))
+              (TopoDag.set-n-nodes! dag (+ slot 1)))
             true)))))
 
-  ;; Transitive `O(N)` subtree cascade-severing!
-  ;; Severs `root-slot` AND every downstream organ whose `parent` belongs to the severed subtree.
-  ;; Returns a `Uint64` bitmask with bit `k` set for every severed organ slot `k`!
+  ;; Transitive `O(N)` subtree cascade-severing:
+  ;; Severs `root-slot` AND every downstream node whose `parent` belongs to the severed subtree.
+  ;; Returns a `Uint64` bitmask with bit `k` set for every severed node slot `k`!
   (defn sever-subtree! [dag root-slot]
-    (let [ob    @(TopoDag.organ-base dag)
-          n     @(TopoDag.n-organs dag)
-          genes (TopoDag.genes dag)
+    (let [nb    @(TopoDag.node-base dag)
+          n     @(TopoDag.n-nodes dag)
+          nodes (TopoDag.nodes dag)
           mask  (Uint64.from-long 0l)
           one   (Uint64.from-long 1l)
           zero  (Uint64.from-long 0l)]
@@ -186,10 +204,10 @@
         mask
         (do
           (for [k root-slot n]
-            (let [g (Array.unsafe-nth genes k)]
-              (when (gene-active? g)
-                (let [pr        (topo-parent @(OrganGene.topo-code g))
-                      par-slot  (- pr ob)
+            (let [nd (Array.unsafe-nth nodes k)]
+              (when (node-active? nd)
+                (let [pr        (topo-parent @(TopoNode.topo-code nd))
+                      par-slot  (- pr nb)
                       par-sev?  (and (>= par-slot root-slot)
                                      (not (Uint64.= (Uint64.bit-and
                                                       (Uint64.bit-shift-right mask (Uint64.from-long (Long.from-int par-slot)))
@@ -200,9 +218,9 @@
                     (let [bit (Uint64.bit-shift-left one (Uint64.from-long (Long.from-int k)))]
                       (do
                         (set! mask (Uint64.bit-or mask bit))
-                        (OrganGene.set-cur-len! g 0.0)
-                        (OrganGene.set-target-len! g 0.0)
-                        (OrganGene.set-bone-use! g 0.0))))))))
+                        (TopoNode.set-cur-scale! nd 0.0)
+                        (TopoNode.set-target-scale! nd 0.0)
+                        (TopoNode.set-utilization! nd 0.0))))))))
           mask))))
 
   (defn mask-has-slot? [mask slot]
@@ -211,31 +229,31 @@
           sh   (Uint64.bit-shift-right mask (Uint64.from-long (Long.from-int slot)))]
       (not (Uint64.= (Uint64.bit-and sh one) zero))))
 
-  ;; Disuse apoptosis leaf pruning (`shaders_sim.carp` L5660-5668):
-  ;; Prunes any active organ `k >= min-slot` with `bone-use < use-thresh` that has NO active children!
-  ;; Returns the count of pruned leaf organs.
-  (defn prune-disused-leaves! [dag min-slot use-thresh]
-    (let [ob     @(TopoDag.organ-base dag)
-          n      @(TopoDag.n-organs dag)
-          genes  (TopoDag.genes dag)
+  ;; Low-utilization leaf pruning:
+  ;; Prunes any active node `k >= min-slot` with `utilization < util-thresh` that has NO active children!
+  ;; Returns the count of pruned leaf nodes.
+  (defn prune-underutilized-leaves! [dag min-slot util-thresh]
+    (let [nb     @(TopoDag.node-base dag)
+          n      @(TopoDag.n-nodes dag)
+          nodes  (TopoDag.nodes dag)
           start  (if (> min-slot 0) min-slot 0)
           pruned 0]
       (do
         (for [k start n]
-          (let [gk (Array.unsafe-nth genes k)]
-            (when (and (gene-active? gk) (< @(OrganGene.bone-use gk) use-thresh))
-              (let [my-id     (+ ob k)
+          (let [nk (Array.unsafe-nth nodes k)]
+            (when (and (node-active? nk) (< @(TopoNode.utilization nk) util-thresh))
+              (let [my-id     (+ nb k)
                     has-child false]
                 (do
                   (for [j (+ k 1) n]
-                    (let [gj (Array.unsafe-nth genes j)]
-                      (when (and (gene-active? gj)
-                                 (= (topo-parent @(OrganGene.topo-code gj)) my-id))
+                    (let [nj (Array.unsafe-nth nodes j)]
+                      (when (and (node-active? nj)
+                                 (= (topo-parent @(TopoNode.topo-code nj)) my-id))
                         (set! has-child true))))
                   (when (not has-child)
                     (do
-                      (OrganGene.set-cur-len! gk 0.0)
-                      (OrganGene.set-target-len! gk 0.0)
+                      (TopoNode.set-cur-scale! nk 0.0)
+                      (TopoNode.set-target-scale! nk 0.0)
                       (set! pruned (+ pruned 1)))))))))
         pruned)))
 )
